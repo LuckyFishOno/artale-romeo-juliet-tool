@@ -1,19 +1,30 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { io } from 'socket.io-client';
 
-const socket = io('http://localhost:3001');
+// 部署時用 VITE_SERVER_URL 指定後端網址；本機開發預設連同一台機器的 3001 port
+const SERVER_URL = import.meta.env.VITE_SERVER_URL || `${window.location.protocol}//${window.location.hostname}:3001`;
+const socket = io(SERVER_URL);
+const NAME_STORAGE_KEY = 'artale_rj_player_name';
 
 const createEmptyGrid = () => Array(10).fill(null).map(() => Array(4).fill(null));
 
 export default function App() {
   const [roomId, setRoomId] = useState('');
-  const [inputRoomId, setInputRoomId] = useState('');
+  const [inputRoomId, setInputRoomId] = useState(() => new URLSearchParams(window.location.search).get('room') || '');
   const [role, setRole] = useState('');
   const [isHost, setIsHost] = useState(false);
-  const [playerName, setPlayerName] = useState(''); 
-  
+  const [playerName, setPlayerName] = useState(() => localStorage.getItem(NAME_STORAGE_KEY) || '');
+  const [connected, setConnected] = useState(socket.connected);
+
   const [players, setPlayers] = useState([]);
   const [grid, setGrid] = useState(createEmptyGrid());
+  const [roleInfo, setRoleInfo] = useState({});
+
+  // 斷線重連時用來自動回到原本房間
+  const sessionRef = useRef({ roomId: '', playerName: '' });
+  useEffect(() => {
+    sessionRef.current = { roomId, playerName: playerName.trim() };
+  }, [roomId, playerName]);
 
   useEffect(() => {
     // 🌟 消除瀏覽器預設白邊
@@ -30,62 +41,55 @@ export default function App() {
       rootEl.style.width = '100%';
     }
 
-    const params = new URLSearchParams(window.location.search);
-    const roomFromUrl = params.get('room');
-    if (roomFromUrl) setInputRoomId(roomFromUrl); 
 
-    socket.on('room_created', (data) => {
+    const enterRoom = (data) => {
       setRoomId(data.roomId); setRole(data.role); setIsHost(data.isHost);
-      window.history.pushState({}, '', `?room=${data.roomId}`);
-    });
-    
-    socket.on('room_joined', (data) => {
-      setRoomId(data.roomId); setRole(data.role); setIsHost(data.isHost);
-      window.history.pushState({}, '', `?room=${data.roomId}`);
-    });
+      window.history.replaceState({}, '', `?room=${data.roomId}`);
+    };
+    socket.on('room_created', enterRoom);
+    socket.on('room_joined', enterRoom);
 
     socket.on('room_state_update', (data) => {
       setPlayers(data.players);
+      setGrid(data.grid);
+      setRoleInfo(data.roleInfo || {});
     });
+
+    socket.on('connect', () => {
+      setConnected(true);
+      const { roomId: currentRoom, playerName: currentName } = sessionRef.current;
+      if (currentRoom && currentName) {
+        socket.emit('join_room', { roomId: currentRoom, playerName: currentName });
+      }
+    });
+    socket.on('disconnect', () => setConnected(false));
 
     socket.on('promoted_to_host', () => {
       setIsHost(true);
       alert('⚠️ 原房主已離開，系統已將您升級為新房主！');
     });
     
-    socket.on('update_cell', ({ row, col, role: cellRole }) => {
-      setGrid(prev => {
-        const newGrid = prev.map(r => [...r]); 
-        newGrid[row][col] = cellRole;
-        return newGrid;
-      });
-    });
-    
-    socket.on('reset_grid', () => setGrid(createEmptyGrid()));
     socket.on('error', (msg) => alert(msg));
 
     return () => {
-      socket.off('room_created'); socket.off('room_joined');
-      socket.off('room_state_update'); socket.off('update_cell'); 
-      socket.off('reset_grid'); socket.off('error'); socket.off('promoted_to_host');
+      ['room_created', 'room_joined', 'room_state_update', 'connect', 'disconnect', 'error', 'promoted_to_host']
+        .forEach(evt => socket.off(evt));
     };
   }, []);
 
+  // 狀態以伺服器為準：送出後等 room_state_update 回來再更新畫面
   const handleCellClick = (row, col) => {
-    if (!roomId || !role) return;
-    const currentCellRole = grid[row][col];
-    const newRole = (currentCellRole === role) ? null : role;
-    
-    setGrid(prev => {
-      const newGrid = prev.map(r => [...r]);
-      newGrid[row][col] = newRole;
-      return newGrid;
-    });
-    socket.emit('color_cell', { roomId, row, col, role: newRole });
+    if (!roomId || !role || !connected) return;
+    const owner = grid[row][col];
+    if (owner && owner !== role) return; // 別人的平台，直接跳過
+    socket.emit('color_cell', { roomId, row, col });
   };
+
+  const rememberName = () => localStorage.setItem(NAME_STORAGE_KEY, playerName.trim());
 
   const handleCreateRoom = () => {
     if (!playerName.trim()) return alert('請先輸入你的名字！');
+    rememberName();
     socket.emit('create_room', { playerName: playerName.trim() });
   };
 
@@ -96,9 +100,12 @@ export default function App() {
       const parsedUrl = new URL(codeToJoin);
       const urlRoom = parsedUrl.searchParams.get('room');
       if (urlRoom) codeToJoin = urlRoom; 
-    } catch (e) {}
+    } catch {
+      // 不是網址就直接當作房號
+    }
 
     if (codeToJoin) {
+      rememberName();
       socket.emit('join_room', { roomId: codeToJoin, playerName: playerName.trim() });
     } else {
       alert('請輸入有效的房號！');
@@ -111,13 +118,15 @@ export default function App() {
   };
 
   const handleCopyLink = () => {
-    const link = `${window.location.origin}?room=${roomId}`;
+    const link = `${window.location.origin}${window.location.pathname}?room=${roomId}`;
     navigator.clipboard.writeText(link).then(() => alert('✅ 房間連結已複製！'))
       .catch(() => alert('複製失敗，請手動複製網址列。'));
   };
 
   const myData = players.find(p => p.role === role);
   const myColor = myData ? myData.color : '#ffffff';
+  const onlineRoles = new Set(players.map(p => p.role));
+  const myFloors = grid.filter(row => row.includes(role)).length;
 
   if (!roomId) {
     return (
@@ -164,6 +173,11 @@ export default function App() {
 
   return (
     <div style={{ minHeight: '100vh', backgroundColor: '#0f172a', color: '#f8fafc', padding: '40px 20px', boxSizing: 'border-box', fontFamily: 'sans-serif', display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
+      {!connected && (
+        <div style={{ width: '100%', maxWidth: '500px', marginBottom: '12px', padding: '10px', backgroundColor: '#7c2d12', color: '#fed7aa', borderRadius: '8px', textAlign: 'center', fontWeight: 'bold', boxSizing: 'border-box' }}>
+          ⚠️ 與伺服器斷線，正在重新連線…
+        </div>
+      )}
       
       <div style={{ 
         width: '100%', 
@@ -205,7 +219,7 @@ export default function App() {
               type="button" 
               onClick={() => {
                 if (window.confirm('確定要離開並重設嗎？')) {
-                  window.location.href = window.location.origin;
+                  window.location.href = window.location.origin + window.location.pathname;
                 }
               }} 
               style={{ padding: '8px 14px', cursor: 'pointer', backgroundColor: '#f43f5e', color: 'white', border: 'none', borderRadius: '6px', fontWeight: 'bold' }}
@@ -241,10 +255,14 @@ export default function App() {
             </button>
           )}
           
+          <p style={{ margin: '0 0 12px 0', color: '#94a3b8', fontSize: '14px', textAlign: 'center' }}>
+            點你在這層的平台；別人標過的平台不用再試。已標記 {myFloors} / 10 層
+          </p>
+
           <div style={{ display: 'flex' }}>
             <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', marginRight: '10px' }}>
               {grid.map((_, rIdx) => (
-                <div key={`label-${rIdx}`} style={{ height: '50px', width: '35px', display: 'flex', alignItems: 'center', justifyContent: 'flex-end', fontSize: '14px', color: '#94a3b8', fontWeight: 'bold' }}>
+                <div key={`label-${rIdx}`} style={{ height: '50px', width: '35px', display: 'flex', alignItems: 'center', justifyContent: 'flex-end', fontSize: '14px', color: grid[rIdx].includes(role) ? '#34d399' : '#94a3b8', fontWeight: 'bold' }}>
                   L{10 - rIdx}
                 </div>
               ))}
@@ -253,9 +271,11 @@ export default function App() {
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 50px)', gap: '4px' }}>
               {grid.map((rowArr, rIdx) =>
                 rowArr.map((cellValue, cIdx) => {
-                  const cellPlayer = players.find(p => p.role === cellValue);
-                  const bgColor = cellPlayer ? cellPlayer.color : '#334155';
-                  const displayName = cellPlayer ? cellPlayer.name : '';
+                  const owner = cellValue ? (players.find(p => p.role === cellValue) || roleInfo[cellValue]) : null;
+                  const bgColor = owner ? owner.color : '#334155';
+                  const isOffline = cellValue && !onlineRoles.has(cellValue);
+                  const displayName = owner ? owner.name + (isOffline ? '(離線)' : '') : '';
+                  const isOthers = cellValue && cellValue !== role;
 
                   return (
                     <div
@@ -263,7 +283,9 @@ export default function App() {
                       onClick={() => handleCellClick(rIdx, cIdx)}
                       style={{
                         position: 'relative', width: '50px', height: '50px', boxSizing: 'border-box',
-                        border: '1px solid #475569', backgroundColor: bgColor, cursor: 'pointer', borderRadius: '4px',
+                        border: cellValue === role ? '2px solid #f8fafc' : '1px solid #475569',
+                        backgroundColor: bgColor, cursor: isOthers ? 'not-allowed' : 'pointer', borderRadius: '4px',
+                        opacity: isOffline ? 0.5 : 1,
                         boxShadow: cellValue ? 'inset 0 0 10px rgba(0,0,0,0.4)' : 'none'
                       }}
                     >
