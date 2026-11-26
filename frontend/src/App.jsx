@@ -71,6 +71,13 @@ export default function App() {
     
     socket.on('error', (msg) => alert(msg));
 
+    // 重新整理時：網址有房號、也記得名字，就直接回到房間
+    const roomFromUrl = new URLSearchParams(window.location.search).get('room');
+    const savedName = localStorage.getItem(NAME_STORAGE_KEY);
+    if (roomFromUrl && savedName) {
+      socket.emit('join_room', { roomId: roomFromUrl, playerName: savedName });
+    }
+
     return () => {
       ['room_created', 'room_joined', 'room_state_update', 'connect', 'disconnect', 'error', 'promoted_to_host']
         .forEach(evt => socket.off(evt));
@@ -274,18 +281,19 @@ export default function App() {
                   const owner = cellValue ? (players.find(p => p.role === cellValue) || roleInfo[cellValue]) : null;
                   const bgColor = owner ? owner.color : '#334155';
                   const isOffline = cellValue && !onlineRoles.has(cellValue);
-                  const displayName = owner ? owner.name + (isOffline ? '(離線)' : '') : '';
+                  const displayName = owner ? owner.name : '';
                   const isOthers = cellValue && cellValue !== role;
 
                   return (
                     <div
                       key={`${rIdx}-${cIdx}`}
+                      title={owner ? `${owner.name}${isOffline ? '（離線）' : ''}` : ''}
                       onClick={() => handleCellClick(rIdx, cIdx)}
                       style={{
                         position: 'relative', width: '50px', height: '50px', boxSizing: 'border-box',
-                        border: cellValue === role ? '2px solid #f8fafc' : '1px solid #475569',
+                        border: cellValue === role ? '2px solid #f8fafc' : `1px ${isOffline ? 'dashed #cbd5e1' : 'solid #475569'}`,
                         backgroundColor: bgColor, cursor: isOthers ? 'not-allowed' : 'pointer', borderRadius: '4px',
-                        opacity: isOffline ? 0.5 : 1,
+                        opacity: isOffline ? 0.45 : 1,
                         boxShadow: cellValue ? 'inset 0 0 10px rgba(0,0,0,0.4)' : 'none'
                       }}
                     >
